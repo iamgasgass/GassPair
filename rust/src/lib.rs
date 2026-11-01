@@ -29,6 +29,13 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod embedded_mux;
+
+// Links idevice's C FFI into this static library so its exported functions
+// (pairable_host_*, rppairing_*, rp_pairing_file_*, idevice_*_free) are
+// available to Swift through the `idevice` module.
+extern crate idevice_ffi;
+
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -44,7 +51,6 @@ use idevice::remote_pairing::{
     RpPairingFile, RpPairingSocket,
 };
 use idevice::IdeviceError;
-use idevice::services::lockdown::LockdownClient;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinSet;
@@ -77,6 +83,18 @@ pub const GASSPAIR_STATUS_VERIFYING: i32 = 12;
 pub const GASSPAIR_STATUS_VERIFY_FAILED: i32 = 13;
 /// Both flows: pairing succeeded, writing the pairing file.
 pub const GASSPAIR_STATUS_SAVING: i32 = 20;
+
+// Lockdown-trust -> RPPairing progress. These are surfaced in the same UI card
+// as the action so users can distinguish a stalled service-open from pairing.
+pub const GASSPAIR_STATUS_RP_TRUST_LOADING: i32 = 40;
+pub const GASSPAIR_STATUS_RP_LOCKDOWN_SESSION: i32 = 41;
+pub const GASSPAIR_STATUS_RP_SERVICE_OPEN: i32 = 42;
+pub const GASSPAIR_STATUS_RP_PAIRING: i32 = 43;
+pub const GASSPAIR_STATUS_RP_CONFIRMING: i32 = 44;
+pub const GASSPAIR_STATUS_RP_VERIFYING: i32 = 45;
+pub const GASSPAIR_STATUS_RP_SAVING: i32 = 46;
+pub const GASSPAIR_STATUS_RP_COMPLETE: i32 = 47;
+pub const GASSPAIR_STATUS_RP_FAILED: i32 = 48;
 
 const HOST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 const ATV_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -112,6 +130,10 @@ pub struct GassPairResult {
     pub host_alt_irk_hex: *mut c_char,
     /// 1 if the pairing was verified with a second connection (Apple TV only).
     pub verified: i32,
+    /// Integrated companion: device endpoint that accepted the Lockdown trust.
+    pub endpoint: *mut c_char,
+    /// Integrated companion: iOS version reported by Lockdown.
+    pub os_version: *mut c_char,
 }
 
 impl GassPairResult {
@@ -124,6 +146,8 @@ impl GassPairResult {
             pairing_file_path: ptr::null_mut(),
             host_alt_irk_hex: ptr::null_mut(),
             verified: 0,
+            endpoint: ptr::null_mut(),
+            os_version: ptr::null_mut(),
         }
     }
 }
@@ -295,13 +319,9 @@ async fn save_pairing_file(file: &RpPairingFile, path: &str) -> Result<(), Strin
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
     }
-    let tmp = format!("{path}.tmp");
-    tokio::fs::write(&tmp, file.to_bytes())
+    write_atomically(path, &file.to_bytes())
         .await
         .map_err(|e| format!("failed to write pairing file: {e}"))?;
-    tokio::fs::rename(&tmp, target)
-        .await
-        .map_err(|e| format!("failed to move pairing file into place: {e}"))?;
 
     let bytes = tokio::fs::read(target)
         .await
@@ -313,6 +333,27 @@ async fn save_pairing_file(file: &RpPairingFile, path: &str) -> Result<(), Strin
         return Err("pairing file on disk is incomplete".into());
     }
     Ok(())
+}
+
+/// Crash-safe write: data goes to `<path>.tmp`, is flushed to storage
+/// (`fsync`) and only then renamed over `path`, so `path` always holds either
+/// the previous or the complete new content. The temp file never lingers.
+async fn write_atomically(path: &str, bytes: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = format!("{path}.tmp");
+    let result = async {
+        let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| format!("create: {e}"))?;
+        file.write_all(bytes).await.map_err(|e| format!("write: {e}"))?;
+        file.sync_all().await.map_err(|e| format!("sync: {e}"))?;
+        drop(file);
+        tokio::fs::rename(&tmp, path).await.map_err(|e| format!("move into place: {e}"))
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result
 }
 
 /// Dual-stack listener: `[::]:port` with `IPV6_V6ONLY` off accepts IPv4-mapped
@@ -339,9 +380,9 @@ fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
 
 /// Runs `work` on a fresh runtime, racing it against the session's cancel flag
 /// and an optional overall timeout. Panics are turned into errors.
-fn run_flow<F>(session: &GassPairSession, timeout: Option<Duration>, work: F) -> Result<Paired, Fail>
+fn run_flow<F, T>(session: &GassPairSession, timeout: Option<Duration>, work: F) -> Result<T, Fail>
 where
-    F: Future<Output = Result<Paired, Fail>>,
+    F: Future<Output = Result<T, Fail>>,
 {
     // A current-thread runtime + LocalSet: everything runs on the calling
     // (background) thread, so none of idevice's futures need to be `Send`.
@@ -479,6 +520,8 @@ pub unsafe extern "C" fn gasspair_result_free(r: *mut GassPairResult) {
         (*r).device_udid,
         (*r).pairing_file_path,
         (*r).host_alt_irk_hex,
+        (*r).endpoint,
+        (*r).os_version,
     ] {
         if !p.is_null() {
             drop(CString::from_raw(p));
@@ -488,111 +531,269 @@ pub unsafe extern "C" fn gasspair_result_free(r: *mut GassPairResult) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gasspair_string_free(value: *mut c_char) {
-    if !value.is_null() { drop(CString::from_raw(value)); }
-}
-
-#[no_mangle]
 pub extern "C" fn gasspair_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
 
-/// Experimental classic Lockdown pairing over a caller-supplied TCP route.
-/// This is deliberately separate from Remote Pairing and requires an explicit
-/// user action in the UI. It only writes a record after Pair and StartSession
-/// both succeed. A successful network probe alone never calls this function.
+// ---------------------------------------------------------------------------
+// Direct RPPairing endpoint operations (LocalDevVPN or LAN)
+// ---------------------------------------------------------------------------
+
+/// Verify an existing RPPairing record against a real RemotePairing service.
+/// `host:port` MUST be the advertised RPPairing service endpoint, not Lockdown
+/// TCP/62078. Returns 0 only after pair-verify and validate_pairing both pass.
 #[no_mangle]
-pub unsafe extern "C" fn gasspair_classic_lockdown_pair(
+pub unsafe extern "C" fn gasspair_verify_rp_endpoint(
     host: *const c_char,
-    out_path: *const c_char,
-    out_error: *mut *mut c_char,
+    port: u16,
+    client_name: *const c_char,
+    pairing_path: *const c_char,
+    out: *mut GassPairResult,
 ) -> i32 {
-    if host.is_null() || out_path.is_null() || out_error.is_null() {
-        return GASSPAIR_ERR_INVALID_ARG;
-    }
-    *out_error = ptr::null_mut();
+    if out.is_null() || port == 0 { return GASSPAIR_ERR_INVALID_ARG; }
+    *out = GassPairResult::empty();
     let host = opt_str(host, "");
-    let out_path = opt_str(out_path, "");
-    if host.is_empty() || out_path.is_empty() || out_path.contains('\0') {
-        *out_error = raw_cstr("Invalid host or output path.");
+    let name = opt_str(client_name, "GassPair");
+    let path = opt_str(pairing_path, "");
+    if host.is_empty() || path.is_empty() {
+        (*out).error = raw_cstr("Host and pairing file path are required.");
         return GASSPAIR_ERR_INVALID_ARG;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("Could not create async runtime: {e}"))?;
-        let local = tokio::task::LocalSet::new();
-        local.block_on(&rt, async {
-            tokio::time::timeout(Duration::from_secs(35), async {
-                let address = if host.contains(':') { format!("[{host}]:62078") } else { format!("{host}:62078") };
-                let stream = TcpStream::connect(&address)
-                    .await
-                    .map_err(|e| format!("TCP connect to {address} failed: {e}"))?;
-                let idevice = idevice::Idevice::new(
-                    Box::new(stream),
-                    "GassPair classic Lockdown pairing",
-                );
-                let mut lockdown = LockdownClient::new(idevice);
-                let service_type = lockdown.idevice.get_type().await
-                    .map_err(|e| format!("Lockdown QueryType failed: {e}"))?;
-                if service_type != "com.apple.mobile.lockdown" {
-                    return Err(format!("Unexpected Lockdown service type: {service_type}"));
-                }
-                let version = lockdown.get_value(Some("ProductVersion"), None).await
-                    .map_err(|e| format!("GetValue(ProductVersion) failed: {e}"))?;
-                let version = version.as_string().unwrap_or("unknown").to_string();
-                let host_id = uuid::Uuid::new_v4().to_string();
-                // A stable BUID is normally managed by usbmuxd. For this isolated
-                // on-device experiment, use a valid persisted-format UUID and report it.
-                // It is not claimed to be shared with a Mac/usbmuxd pairing database.
-                let system_buid = uuid::Uuid::new_v4().to_string();
-                let record = match lockdown
-                    .pair_once(host_id, system_buid, Some("GassPair LocalDevVPN"))
-                    .await
-                {
-                    Ok(record) => record,
-                    Err(idevice::IdeviceError::GetProhibited) => {
-                        return Err(format!(
-                            "iOS {version} explicitly prohibited classic Lockdown Pair on this connection (GetProhibited). TCP and Lockdown plist diagnostics are working, but the device refuses this pairing method. GassPair will not retry, bypass the refusal, or create a synthetic pairing record. Use Apple's supported Remote Pairing flow for iPhone/iPad; the documented idevicepair -w CU/SRP flow is for Apple TV. No pairing file was written."
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "Classic Lockdown Pair failed on iOS {version}: {error}. No pairing file was written."
-                        ));
-                    }
-                };
-                lockdown
-                    .start_session(&record)
-                    .await
-                    .map_err(|e| format!("Pair returned a record, but StartSession TLS verification failed: {e}. No pairing file was written."))?;
-                let bytes = record
-                    .serialize()
-                    .map_err(|e| format!("Could not serialize the verified pairing record: {e}"))?;
-                let target = Path::new(&out_path);
-                if let Some(parent) = target.parent() {
-                    tokio::fs::create_dir_all(parent).await
-                        .map_err(|e| format!("Could not create output directory: {e}"))?;
-                }
-                let tmp = format!("{out_path}.tmp-{}", uuid::Uuid::new_v4());
-                tokio::fs::write(&tmp, &bytes).await
-                    .map_err(|e| format!("Could not write temporary pairing record: {e}"))?;
-                tokio::fs::rename(&tmp, target).await
-                    .map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("Could not atomically install pairing record: {e}") })?;
-                let readback = tokio::fs::read(target).await
-                    .map_err(|e| format!("Could not read back pairing record: {e}"))?;
-                idevice::pairing_file::PairingFile::from_bytes(&readback)
-                    .map_err(|e| format!("Saved file did not parse as a classic pairing record: {e}"))?;
-                Ok::<String, String>(format!("Classic Lockdown Pair and StartSession TLS succeeded on iOS {version}. Saved and re-read verified pairing record: {out_path}. SystemBUID is local to this GassPair attempt; compatibility with usbmuxd/macOS has not been established."))
-            }).await.map_err(|_| "Classic Lockdown pairing timed out after 35 seconds. No success is assumed.".to_string())?
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|e| format!("runtime: {e}"))?;
+        rt.block_on(async {
+            let bytes = tokio::fs::read(&path).await.map_err(|e| format!("read pairing file: {e}"))?;
+            let mut file = RpPairingFile::from_bytes(&bytes).map_err(|e| format!("invalid RPPairing file: {e}"))?;
+            let addr = format!("{}:{}", host, port);
+            let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr)).await
+                .map_err(|_| "TCP connect timed out".to_string())?
+                .map_err(|e| format!("TCP connect failed: {e}"))?;
+            let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), &name);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                client.attempt_pair_verify().await.map_err(|e| format!("pair-verify handshake failed: {e}"))?;
+                client.validate_pairing(&mut file).await.map_err(|e| format!("pair-verify validation failed: {e}"))?;
+                Ok::<(), String>(())
+            }).await.map_err(|_| "pair-verify timed out".to_string())??;
+            Ok::<String, String>(format!("RPPairing pair-verify succeeded against {addr}."))
         })
     }));
     match result {
-        Ok(Ok(message)) => { *out_error = raw_cstr(&message); GASSPAIR_OK }
-        Ok(Err(message)) => { *out_error = raw_cstr(&message); GASSPAIR_ERR }
-        Err(payload) => { *out_error = raw_cstr(&format!("Caught internal panic: {}", panic_message(payload.as_ref()))); GASSPAIR_ERR }
+        Ok(Ok(message)) => { (*out).verified = 1; (*out).device_name = raw_cstr(&message); GASSPAIR_OK }
+        Ok(Err(e)) => { (*out).error = raw_cstr(&e); GASSPAIR_ERR }
+        Err(_) => { (*out).error = raw_cstr("Internal panic while verifying RPPairing endpoint."); GASSPAIR_ERR }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integrated usbmuxd companion (in-app replacement for the macOS helper)
+// ---------------------------------------------------------------------------
+
+const MUX_CLIENT_NAME: &str = "GassPair";
+const MUX_PROBE_FLOW_TIMEOUT: Duration = Duration::from_secs(120);
+const MUX_CREATE_FLOW_TIMEOUT: Duration = Duration::from_secs(480);
+const MUX_VERIFY_FLOW_TIMEOUT: Duration = Duration::from_secs(180);
+
+unsafe fn write_mux_outcome(
+    out: *mut GassPairResult,
+    outcome: Result<embedded_mux::MuxOutcome, Fail>,
+) -> i32 {
+    match outcome {
+        Ok(done) => {
+            let (paired, endpoint, os_version) = done.into_paired();
+            (*out).endpoint = raw_cstr(&endpoint);
+            (*out).os_version = raw_cstr(&os_version);
+            write_outcome(out, Ok(paired))
+        }
+        Err(fail) => write_outcome(out, Err(fail)),
+    }
+}
+
+/// Common FFI prelude: resets `out`, validates and claims the session.
+unsafe fn begin_mux<'a>(session: *mut GassPairSession, out: *mut GassPairResult) -> Result<&'a GassPairSession, i32> {
+    if out.is_null() {
+        return Err(GASSPAIR_ERR_INVALID_ARG);
+    }
+    *out = GassPairResult::empty();
+    let Some(session) = session.as_ref() else {
+        (*out).error = raw_cstr("invalid session");
+        return Err(GASSPAIR_ERR_INVALID_ARG);
+    };
+    if !claim(session) {
+        (*out).error = raw_cstr("session already used");
+        return Err(GASSPAIR_ERR_INVALID_ARG);
+    }
+    Ok(session)
+}
+
+fn mux_callbacks(status_cb: GassPairStatusCb, ctx: *mut c_void) -> Callbacks {
+    Callbacks { ready: None, pin: None, pin_request: None, status: status_cb, ctx }
+}
+
+/// Integrated companion — finds the device automatically. Tries every address
+/// in `endpoints` (newline separated; empty = LocalDevVPN 10.7.0.1) and returns
+/// the first that accepts an authenticated Lockdown session with the imported
+/// trust: UDID, name, ProductType (device_model), iOS version and endpoint.
+#[no_mangle]
+pub unsafe extern "C" fn gasspair_mux_probe(
+    session: *mut GassPairSession,
+    endpoints: *const c_char,
+    lockdown_path: *const c_char,
+    status_cb: GassPairStatusCb,
+    ctx: *mut c_void,
+    out: *mut GassPairResult,
+) -> i32 {
+    let session = match begin_mux(session, out) { Ok(s) => s, Err(rc) => return rc };
+    let lockdown_path = opt_str(lockdown_path, "");
+    if lockdown_path.is_empty() {
+        (*out).error = raw_cstr("Import a Lockdown.plist first.");
+        return GASSPAIR_ERR_INVALID_ARG;
+    }
+    let endpoints = embedded_mux::parse_endpoints(&opt_str(endpoints, ""));
+    let flow = embedded_mux::probe_flow(endpoints, lockdown_path, MUX_CLIENT_NAME.into(), mux_callbacks(status_cb, ctx));
+    write_mux_outcome(out, run_flow(session, Some(MUX_PROBE_FLOW_TIMEOUT), flow))
+}
+
+/// Integrated companion — fully automatic RPPairing creation from an imported
+/// Lockdown trust: probe → RemotePairingLockdownService two-pass sequence →
+/// independent pair-verify on a third connection → atomic save + read-back.
+/// Status codes 40-48 and 60-62 are reported. Nothing is written on failure.
+#[no_mangle]
+pub unsafe extern "C" fn gasspair_mux_create_rppairing(
+    session: *mut GassPairSession,
+    endpoints: *const c_char,
+    lockdown_path: *const c_char,
+    client_name: *const c_char,
+    out_path: *const c_char,
+    status_cb: GassPairStatusCb,
+    ctx: *mut c_void,
+    out: *mut GassPairResult,
+) -> i32 {
+    let session = match begin_mux(session, out) { Ok(s) => s, Err(rc) => return rc };
+    let lockdown_path = opt_str(lockdown_path, "");
+    let out_path = opt_str(out_path, "");
+    if lockdown_path.is_empty() || out_path.is_empty() {
+        (*out).error = raw_cstr("Lockdown.plist path and output path are required.");
+        return GASSPAIR_ERR_INVALID_ARG;
+    }
+    let name = opt_str(client_name, MUX_CLIENT_NAME);
+    let endpoints = embedded_mux::parse_endpoints(&opt_str(endpoints, ""));
+    let flow = embedded_mux::create_flow(endpoints, lockdown_path, name, out_path, mux_callbacks(status_cb, ctx));
+    write_mux_outcome(out, run_flow(session, Some(MUX_CREATE_FLOW_TIMEOUT), flow))
+}
+
+/// Integrated companion — pair-verify an existing RPPairing record (no setup,
+/// no PIN) and write a verified byte-identical copy to `out_path`.
+#[no_mangle]
+pub unsafe extern "C" fn gasspair_mux_verify_rppairing(
+    session: *mut GassPairSession,
+    endpoints: *const c_char,
+    lockdown_path: *const c_char,
+    rp_path: *const c_char,
+    client_name: *const c_char,
+    out_path: *const c_char,
+    status_cb: GassPairStatusCb,
+    ctx: *mut c_void,
+    out: *mut GassPairResult,
+) -> i32 {
+    let session = match begin_mux(session, out) { Ok(s) => s, Err(rc) => return rc };
+    let lockdown_path = opt_str(lockdown_path, "");
+    let rp_path = opt_str(rp_path, "");
+    let out_path = opt_str(out_path, "");
+    if lockdown_path.is_empty() || rp_path.is_empty() || out_path.is_empty() {
+        (*out).error = raw_cstr("Lockdown.plist, RPPairing file and output paths are required.");
+        return GASSPAIR_ERR_INVALID_ARG;
+    }
+    let name = opt_str(client_name, MUX_CLIENT_NAME);
+    let endpoints = embedded_mux::parse_endpoints(&opt_str(endpoints, ""));
+    let flow = embedded_mux::verify_flow(endpoints, lockdown_path, rp_path, name, out_path, mux_callbacks(status_cb, ctx));
+    write_mux_outcome(out, run_flow(session, Some(MUX_VERIFY_FLOW_TIMEOUT), flow))
+}
+
+/// Kept for ABI compatibility (2.3.x). Now runs the integrated companion on
+/// `host` (Lockdown is always 62078, so `port` is ignored) without a
+/// cancellable session.
+#[no_mangle]
+pub unsafe extern "C" fn gasspair_create_rp_from_lockdown_endpoint(
+    host: *const c_char,
+    _port: u16,
+    client_name: *const c_char,
+    lockdown_path: *const c_char,
+    out_path: *const c_char,
+    status_cb: GassPairStatusCb,
+    ctx: *mut c_void,
+    out: *mut GassPairResult,
+) -> i32 {
+    let session = gasspair_session_new();
+    let rc = gasspair_mux_create_rppairing(session, host, lockdown_path, client_name, out_path, status_cb, ctx, out);
+    gasspair_session_free(session);
+    rc
+}
+
+/// Create a fresh RPPairing record by performing the real RemotePairing PIN
+/// protocol against an advertised service endpoint. This is NOT a Lockdown
+/// pairing operation. The service must actually speak RPPairing on host:port.
+#[no_mangle]
+pub unsafe extern "C" fn gasspair_create_rp_endpoint(
+    host: *const c_char,
+    port: u16,
+    client_name: *const c_char,
+    pin: *const c_char,
+    out_path: *const c_char,
+    out: *mut GassPairResult,
+) -> i32 {
+    if out.is_null() || port == 0 { return GASSPAIR_ERR_INVALID_ARG; }
+    *out = GassPairResult::empty();
+    let host = opt_str(host, "");
+    let name = opt_str(client_name, "GassPair");
+    let pin = opt_str(pin, "");
+    let path = opt_str(out_path, "");
+    if host.is_empty() || path.is_empty() || pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        (*out).error = raw_cstr("Provide a real RPPairing host, port, output path, and six-digit PIN.");
+        return GASSPAIR_ERR_INVALID_ARG;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|e| format!("runtime: {e}"))?;
+        rt.block_on(async {
+            let addr = format!("{}:{}", host, port);
+            let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr)).await
+                .map_err(|_| "TCP connect timed out".to_string())?
+                .map_err(|e| format!("TCP connect failed: {e}"))?;
+            let mut file = fresh_pairing_file(&name);
+            let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), &name);
+            let pin_for_attempt = pin.clone();
+            tokio::time::timeout(Duration::from_secs(60), client.connect(&mut file, move || {
+                let supplied_pin = pin_for_attempt.clone();
+                async move { supplied_pin }
+            })).await
+                .map_err(|_| "RPPairing setup timed out".to_string())?
+                .map_err(|e| format!("RPPairing setup rejected or failed: {e}"))?;
+            let peer = client.paired_peer_device().map_err(|e| format!("pairing completed without peer identity: {e}"))?.clone();
+            drop(client);
+            // Verify on a fresh connection before writing any record to disk.
+            let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr)).await
+                .map_err(|_| "verification TCP connect timed out".to_string())?
+                .map_err(|e| format!("verification TCP connect failed: {e}"))?;
+            let mut verifier = RemotePairingClient::new(RpPairingSocket::new(stream), &name);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                verifier.attempt_pair_verify().await.map_err(|e| format!("pair-verify handshake failed: {e}"))?;
+                verifier.validate_pairing(&mut file).await.map_err(|e| format!("pair-verify validation failed: {e}"))?;
+                Ok::<(), String>(())
+            }).await.map_err(|_| "pair-verify timed out".to_string())??;
+            save_pairing_file(&file, &path).await?;
+            Ok::<(String, String, String), String>((peer.name, peer.model, peer.remotepairing_udid))
+        })
+    }));
+    match result {
+        Ok(Ok((device_name, model, udid))) => {
+            (*out).device_name = raw_cstr(&device_name); (*out).device_model = raw_cstr(&model);
+            (*out).device_udid = raw_cstr(&udid); (*out).pairing_file_path = raw_cstr(&path); (*out).verified = 1;
+            GASSPAIR_OK
+        }
+        Ok(Err(e)) => { (*out).error = raw_cstr(&e); GASSPAIR_ERR }
+        Err(_) => { (*out).error = raw_cstr("Internal panic during RPPairing creation."); GASSPAIR_ERR }
     }
 }
 

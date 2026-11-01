@@ -2,3 +2,8 @@ module GassPairFFI {
     header "gasspair.h"
     export *
 }
+
+module idevice {
+    header "idevice.h"
+    export *
+}

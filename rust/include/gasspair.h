@@ -31,6 +31,19 @@ extern "C" {
 #define GASSPAIR_STATUS_VERIFYING 12      // Apple TV: verifying the pairing
 #define GASSPAIR_STATUS_VERIFY_FAILED 13  // Apple TV: message = reason (file still saved)
 #define GASSPAIR_STATUS_SAVING 20         // both: writing the pairing file
+#define GASSPAIR_STATUS_RP_TRUST_LOADING 40
+#define GASSPAIR_STATUS_RP_LOCKDOWN_SESSION 41
+#define GASSPAIR_STATUS_RP_SERVICE_OPEN 42
+#define GASSPAIR_STATUS_RP_PAIRING 43
+#define GASSPAIR_STATUS_RP_CONFIRMING 44
+#define GASSPAIR_STATUS_RP_VERIFYING 45
+#define GASSPAIR_STATUS_RP_SAVING 46
+#define GASSPAIR_STATUS_RP_COMPLETE 47
+#define GASSPAIR_STATUS_RP_FAILED 48
+// Integrated (in-app) usbmuxd companion
+#define GASSPAIR_STATUS_MUX_PROBING 60          // message = candidate endpoint
+#define GASSPAIR_STATUS_MUX_ATTACHED 61         // message = "udid\nname\nproductType\niOS\nendpoint"
+#define GASSPAIR_STATUS_MUX_ENDPOINT_FAILED 62  // message = "endpoint: reason"
 
 typedef struct GassPairSession GassPairSession;
 
@@ -60,6 +73,8 @@ typedef struct {
     char *pairing_file_path;
     char *host_alt_irk_hex;
     int32_t verified;
+    char *endpoint;    // integrated companion: endpoint that accepted the trust
+    char *os_version;  // integrated companion: iOS version from Lockdown
 } GassPairResult;
 
 // Sessions are one-shot: new -> run (on a background thread) -> free.
@@ -94,16 +109,72 @@ int32_t gasspair_pair_apple_tv(GassPairSession *session,
                                void *ctx,
                                GassPairResult *out);
 
-void gasspair_result_free(GassPairResult *r);
-// Experimental classic Lockdown Pair over a routed TCP host. Call only after
-// explicit user confirmation. Returns 0 on verified Pair + StartSession and
-// read-back validation; otherwise returns nonzero and puts a diagnostic in
-// out_message (caller must free it with gasspair_result_free? No: use free()).
-int32_t gasspair_classic_lockdown_pair(const char *host,
-                                       const char *out_path,
-                                       char **out_message);
-void gasspair_string_free(char *value);
+// ---------------------------------------------------------------------------
+// Integrated usbmuxd companion (no Mac required)
+//
+// In-app replacement for the macOS usbmuxd companion. The provider performs
+// usbmuxd's Connect step itself (a device socket to <endpoint>:<port>, e.g.
+// through LocalDevVPN), and the rest is the same flow the companion ran:
+// authenticated Lockdown with the imported trust, StartService
+// com.apple.dt.remotepairingdeviced.lockdown, the two-pass RPPairing sequence,
+// an independent pair-verify on a third connection, then an atomic save.
+//
+// `endpoints`: newline-separated candidate device addresses, tried in order;
+// NULL/empty = 10.7.0.1 (LocalDevVPN). Sessions are one-shot and cancellable
+// with gasspair_session_cancel. Status codes 40-48 and 60-62 are reported.
+// ---------------------------------------------------------------------------
+int32_t gasspair_mux_probe(GassPairSession *session,
+                           const char *endpoints,
+                           const char *lockdown_path,
+                           GassPairStatusCb status_cb,
+                           void *ctx,
+                           GassPairResult *out);
 
+int32_t gasspair_mux_create_rppairing(GassPairSession *session,
+                                      const char *endpoints,
+                                      const char *lockdown_path,
+                                      const char *client_name,
+                                      const char *out_path,
+                                      GassPairStatusCb status_cb,
+                                      void *ctx,
+                                      GassPairResult *out);
+
+int32_t gasspair_mux_verify_rppairing(GassPairSession *session,
+                                      const char *endpoints,
+                                      const char *lockdown_path,
+                                      const char *rp_path,
+                                      const char *client_name,
+                                      const char *out_path,
+                                      GassPairStatusCb status_cb,
+                                      void *ctx,
+                                      GassPairResult *out);
+
+// Deprecated (2.3.x ABI): now runs gasspair_mux_create_rppairing on `host`
+// without a cancellable session; `port` is ignored (Lockdown is 62078).
+// Create a real RPPairing record through the Lockdown-authenticated
+// com.apple.dt.remotepairingdeviced.lockdown service. The optional status callback
+// receives progress codes 40-48; each message pointer is valid only during callback. `port` is normally 62078;
+// `lockdown_path` must be an existing, valid Lockdown pairing record for this
+// device. Returns success only after a new record passes pair-verify.
+int32_t gasspair_create_rp_from_lockdown_endpoint(const char *host, uint16_t port,
+                                                   const char *client_name,
+                                                   const char *lockdown_path,
+                                                   const char *out_path,
+                                                   GassPairStatusCb status_cb,
+                                                   void *ctx,
+                                                   GassPairResult *out);
+
+// Direct RPPairing endpoint operations. Host/port must be the actual RPPairing
+// service endpoint, NOT Lockdown TCP/62078. Creation writes only after real
+// pair-verify succeeds.
+int32_t gasspair_verify_rp_endpoint(const char *host, uint16_t port,
+                                    const char *client_name, const char *pairing_path,
+                                    GassPairResult *out);
+int32_t gasspair_create_rp_endpoint(const char *host, uint16_t port,
+                                    const char *client_name, const char *pin,
+                                    const char *out_path, GassPairResult *out);
+
+void gasspair_result_free(GassPairResult *r);
 const char *gasspair_version(void);
 
 #ifdef __cplusplus

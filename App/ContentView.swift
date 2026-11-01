@@ -1,11 +1,28 @@
 import SwiftUI
+import GassPairFFI
 import UIKit
+import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @StateObject private var controller = PairingController.shared
-    @State private var appleTVPin = ""
-    @State private var showingLocalDevVPNProbe = false
+    /// The device-initiated "Pair with …" entry in Settings › Developer Mode
+    /// exists from iOS 27. Older systems can still host pairing for another device.
+    static var thisDeviceCanSelfPair: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0))
+    }
+
+    @ObservedObject private var service = OnDevicePairingService.shared
+    @ObservedObject private var muxCompanion = IntegratedUsbmuxdCompanion.shared
+    @State private var appleTVPIN = ""
+    @State private var pairingAppleTV = false
+    @AppStorage("keepAliveAudio") private var keepAliveAudio = true
+    @AppStorage("keepAliveLocation") private var keepAliveLocation = true
     @FocusState private var pinFieldFocused: Bool
+    @State private var showingLockdownFileImporter = false
+    @State private var showingIntegratedCompanion = false
+    @State private var lockdownImportMessage: String?
+    @State private var lockdownImportSucceeded = false
+    @State private var lockdownPairingLoaded = false
 
     var body: some View {
         ScrollView {
@@ -18,40 +35,34 @@ struct ContentView: View {
 
                 content
                     .frame(maxWidth: 340)
-
-                if let status = controller.statusLine, showsStatusLine {
-                    Text(status)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 340)
-                        .transition(.opacity)
-                }
             }
             .padding()
             .frame(maxWidth: .infinity)
         }
-        .animation(.default, value: controller.phase)
-        .animation(.default, value: controller.statusLine)
-        .sheet(isPresented: $showingLocalDevVPNProbe) {
-            NavigationView { LocalDevVPNProbeView() }
+        .animation(.default, value: service.phase)
+        .fileImporter(isPresented: $showingLockdownFileImporter,
+                      allowedContentTypes: [.propertyList, .xml, .data],
+                      allowsMultipleSelection: false) { result in
+            importLockdownPairingFile(result)
         }
-    }
-
-    private var showsStatusLine: Bool {
-        switch controller.phase {
-        case .idle, .success, .failed: return false
-        default: return true
+        .sheet(isPresented: $showingIntegratedCompanion) {
+            NavigationStack {
+                IntegratedUsbmuxdCompanionView()
+            }
+        }
+        .onAppear {
+            lockdownPairingLoaded = FileManager.default.fileExists(atPath: importedLockdownFileURL.path)
         }
     }
 
     @ViewBuilder
     private var content: some View {
-        switch controller.phase {
+        switch service.phase {
         case .idle:
             VStack(spacing: 20) {
                 Button {
-                    controller.startDevicePairing()
+                    pairingAppleTV = false
+                    service.start(discoverAppleTVs: false)
                 } label: {
                     Label("Pair iPhone or iPad", systemImage: "iphone")
                         .font(.headline)
@@ -61,7 +72,8 @@ struct ContentView: View {
                 .controlSize(.large)
 
                 Button {
-                    controller.browseForAppleTVs()
+                    pairingAppleTV = true
+                    service.start(advertisePhone: false)
                 } label: {
                     Label("Pair Apple TV", systemImage: "appletv")
                         .font(.headline)
@@ -70,80 +82,106 @@ struct ContentView: View {
                 .pillButton()
                 .controlSize(.large)
 
-                Button { showingLocalDevVPNProbe = true } label: {
-                    Label("Test LocalDevVPN → Lockdown", systemImage: "network")
-                        .frame(maxWidth: .infinity)
-                }
-                .pillButton()
-                .controlSize(.large)
-
-                if !PairingController.thisDeviceCanSelfPair {
+                if !Self.thisDeviceCanSelfPair {
                     selfPairNotice
                 }
 
-                if let last = controller.lastPairing {
-                    lastPairingCard(last)
-                }
+                integratedUsbmuxdCard
 
                 keepAliveOptions
             }
 
-        case .preparing:
-            VStack(spacing: 16) {
-                ProgressView()
-                Text("Getting ready…")
-                    .foregroundStyle(.secondary)
-                Text("Allow **Local Network** and **Notifications** if asked.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                cancelButton
+        case .discovering:
+            if pairingAppleTV {
+                VStack(spacing: 16) {
+                    Text("Choose an Apple TV")
+                        .font(.headline)
+                    Text("On Apple TV, open **Settings › Remotes and Devices › Remote App and Devices** and keep that screen open.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+
+                    if service.appleTVDevices.isEmpty {
+                        ProgressView("Looking for Apple TVs…")
+                    } else {
+                        ForEach(service.appleTVDevices) { device in
+                            Button {
+                                appleTVPIN = ""
+                                service.pairAppleTV(device)
+                            } label: {
+                                Label(device.name, systemImage: "appletv")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .pillButton()
+                            .controlSize(.large)
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        Button("Refresh") {
+                            service.cancel()
+                            pairingAppleTV = true
+                            service.start(advertisePhone: false)
+                        }
+                        .pillButton()
+                        cancelButton
+                    }
+                }
+            } else {
+                VStack(spacing: 16) {
+                    ProgressView()
+                    Text("Waiting for a device to connect…")
+                        .foregroundStyle(.secondary)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(Self.thisDeviceCanSelfPair
+                             ? "On this device or another iPhone/iPad:"
+                             : "On the iPhone/iPad to pair (iOS 27 or later):")
+                            .font(.subheadline.weight(.semibold))
+                        guideStep(1, "Open the **Settings** app on the device being paired")
+                        guideStep(2, "Go to **Privacy & Security › Developer Mode**")
+                        guideStep(3, "Tap **Pair with \(service.hostname)**")
+                        guideStep(4, "Enter the code shown by GassPair or in its notification")
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassCard(cornerRadius: 20)
+
+                    Text("For this device, GassPair stays active while you open Settings. For another device, keep this screen open to see its code.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+
+                    HStack(spacing: 12) {
+                        Button("Restart") {
+                            service.cancel()
+                            pairingAppleTV = false
+                            service.start(discoverAppleTVs: false)
+                        }
+                        .pillButton()
+                        cancelButton
+                    }
+                }
             }
 
         case .waiting:
             VStack(spacing: 16) {
                 ProgressView()
-                Text(PairingController.thisDeviceCanSelfPair
-                     ? "Waiting for this device to connect…"
-                     : "Waiting for a device to connect…")
-                    .foregroundStyle(.secondary)
-
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(PairingController.thisDeviceCanSelfPair
-                         ? "On this device:"
-                         : "On the iPhone/iPad to pair (iOS 27 or later):")
-                        .font(.subheadline.weight(.semibold))
-                    guideStep(1, "Open the **Settings** app")
-                    guideStep(2, "Go to **Privacy & Security**")
-                    guideStep(3, "Tap **Developer Mode**")
-                    guideStep(4, "Scroll down and tap **Pair with GassPair**")
-                    guideStep(5, PairingController.thisDeviceCanSelfPair
-                              ? "Enter the code from the GassPair notification (it's also on your clipboard)"
-                              : "Enter the code shown here in GassPair")
-                }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .glassCard(cornerRadius: 20)
-
-                Text("If **Pair with GassPair** doesn't show up, leave Developer Mode and open it again, or tap Restart.")
-                    .font(.caption)
+                Text(service.mode == .appleTV
+                     ? "Pairing with \(service.selectedAppleTVName ?? "Apple TV")…"
+                     : "Confirming the iPhone or iPad pairing…")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-
-                HStack(spacing: 12) {
-                    Button("Restart") {
-                        controller.cancel()
-                        controller.startDevicePairing()
-                    }
-                    .pillButton()
-                    cancelButton
-                }
+                cancelButton
             }
 
-        case .showPin(let pin):
+        case .pin(let pin):
             VStack(spacing: 16) {
-                Text("Enter this code on your device")
+                Text(service.mode == .localDevice
+                     ? "Enter this code in Settings on this device"
+                     : "Enter this code on the other device")
                     .font(.headline)
+                    .multilineTextAlignment(.center)
                 Text(pin)
                     .font(.system(size: 48, weight: .bold, design: .rounded))
                     .monospacedDigit()
@@ -152,7 +190,7 @@ struct ContentView: View {
                     .padding(.horizontal, 28)
                     .padding(.vertical, 14)
                     .glassCapsule()
-                Text("Settings › Privacy & Security › Developer Mode › Pair with GassPair")
+                Text("Settings › Privacy & Security › Developer Mode › Pair with \(service.hostname)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -160,110 +198,62 @@ struct ContentView: View {
                 cancelButton
             }
 
-        case .browsingAppleTV:
+        case .appleTVPIN:
             VStack(spacing: 16) {
-                Text("Choose an Apple TV")
+                Text("Pair with \(service.selectedAppleTVName ?? "Apple TV")")
                     .font(.headline)
-                Text("On Apple TV, open **Settings › Remotes and Devices › Remote App and Devices** and keep that screen open.")
+                Text("Enter the six-digit code shown on your Apple TV.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-
-                if controller.appleTVs.isEmpty {
-                    ProgressView("Looking for Apple TVs…")
-                } else {
-                    ForEach(controller.appleTVs) { device in
-                        Button {
-                            appleTVPin = ""
-                            controller.pairAppleTV(device)
-                        } label: {
-                            Label(device.name, systemImage: "appletv")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .pillButton()
-                        .controlSize(.large)
-                    }
-                }
-
-                HStack(spacing: 12) {
-                    Button("Refresh") { controller.refreshAppleTVs() }
-                        .pillButton()
-                    cancelButton
-                }
-            }
-
-        case .enteringAppleTVPin(let device, let attempt):
-            VStack(spacing: 16) {
-                Text("Pair with \(device.name)")
-                    .font(.headline)
-                Text(attempt > 1
-                     ? LocalizedStringKey("That code didn't work. Enter the **new** code shown on your Apple TV.")
-                     : LocalizedStringKey("Enter the six-digit code shown on your Apple TV."))
-                    .font(.subheadline)
-                    .foregroundStyle(attempt > 1 ? AnyShapeStyle(Color.orange) : AnyShapeStyle(HierarchicalShapeStyle.secondary))
-                    .multilineTextAlignment(.center)
-                TextField("000000", text: $appleTVPin)
+                TextField("Six-digit code", text: $appleTVPIN)
                     .keyboardType(.numberPad)
                     .textContentType(.oneTimeCode)
                     .multilineTextAlignment(.center)
                     .font(.system(size: 32, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .focused($pinFieldFocused)
-                    .onChange(of: appleTVPin) { value in
-                        let digits = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
-                        if digits != value { appleTVPin = digits }
-                        if digits.count == 6 { controller.submitAppleTVPin(digits) }
+                    .onChange(of: appleTVPIN) { newValue in
+                        appleTVPIN = String(newValue.filter { $0 >= "0" && $0 <= "9" }.prefix(6))
                     }
                     .padding()
                     .glassCard(cornerRadius: 16)
                 Button("Pair") {
-                    controller.submitAppleTVPin(appleTVPin)
+                    service.submitAppleTVPIN(appleTVPIN)
+                    appleTVPIN = ""
                 }
                 .pillButton()
                 .controlSize(.large)
-                .disabled(appleTVPin.count != 6)
+                .disabled(appleTVPIN.count != 6)
                 cancelButton
             }
             .onAppear {
-                appleTVPin = ""
+                appleTVPIN = ""
                 pinFieldFocused = true
             }
-            .id(attempt) // fresh field (and onAppear) for every new attempt
 
-        case .pairingAppleTV(let text):
-            VStack(spacing: 16) {
-                ProgressView()
-                Text(text)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                cancelButton
-            }
-
-        case .success(let device):
+        case .success(let name, let model, let isLocal):
             VStack(spacing: 12) {
                 Label("Paired", systemImage: "checkmark.seal.fill")
                     .foregroundStyle(.green)
                     .font(.title3.bold())
-                if !device.name.isEmpty {
-                    Text(device.model.isEmpty ? device.name : "\(device.name) · \(device.model)")
+                if !name.isEmpty || !model.isEmpty {
+                    Text([name, model].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-                if device.kind == .appleTV {
-                    Label(device.verified ? "Connection verified" : "Saved (couldn't verify — pair again if it doesn't work)",
-                          systemImage: device.verified ? "checkmark.shield" : "exclamationmark.triangle")
+                if let exportURL = service.exportURL {
+                    exportButton(for: exportURL)
+                        .padding(.top, 4)
+                }
+                if isLocal {
+                    Text("Also available in **Files › On My iPhone › GassPair**.")
                         .font(.caption)
-                        .foregroundStyle(device.verified ? Color.secondary : Color.orange)
+                        .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
-                exportButton(for: device)
-                    .padding(.top, 4)
-                Text("Also available in **Files › On My iPhone › GassPair**.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
 
-                Button("Done") { controller.reset() }
+                Button("Done") { service.reset() }
                     .pillButton()
             }
 
@@ -277,7 +267,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
-                Button("Try Again") { controller.reset() }
+                Button("Try Again") { service.reset() }
                     .pillButton()
                     .controlSize(.large)
                     .padding(.top, 4)
@@ -285,32 +275,94 @@ struct ContentView: View {
         }
     }
 
+    private var integratedUsbmuxdCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: muxCompanion.statusSymbol)
+                    .font(.title3)
+                    .foregroundStyle(muxCompanion.statusTint)
+                    .frame(width: 44, height: 44)
+                    .glassCircle()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("usbmuxd (integrated)")
+                        .font(.headline)
+                    Text(muxCompanion.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Text("Built into GassPair, no Mac needed. Import the Lockdown.plist: the device is found, the RPPairing record is created and independently verified automatically.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                showingIntegratedCompanion = true
+            } label: {
+                Label("Open usbmuxd (integrated)", systemImage: "cable.connector")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+            }
+            .prominentPillButton()
+            .controlSize(.large)
+            Button {
+                showingLockdownFileImporter = true
+            } label: {
+                Label(lockdownPairingLoaded ? "Replace Lockdown.plist" : "Import Lockdown.plist",
+                      systemImage: "doc.badge.arrow.up")
+                    .frame(maxWidth: .infinity)
+            }
+            .pillButton()
+            .disabled(muxCompanion.isBusy)
+            if let lockdownImportMessage {
+                Text(lockdownImportMessage)
+                    .font(.caption)
+                    .foregroundStyle(lockdownImportSucceeded ? .green : .orange)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(cornerRadius: 20)
+    }
+
+    private var importedLockdownFileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("lockdown_pairing_imported.plist")
+    }
+
+    private func importLockdownPairingFile(_ result: Result<[URL], Error>) {
+        do {
+            guard let source = try result.get().first else { return }
+            let scoped = source.startAccessingSecurityScopedResource()
+            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+            let data = try Data(contentsOf: source, options: [.mappedIfSafe])
+            try IntegratedUsbmuxdCompanion.storeLockdown(data)
+            lockdownPairingLoaded = true
+            lockdownImportSucceeded = true
+            lockdownImportMessage = "Lockdown pairing record imported. The integrated usbmuxd companion is starting automatically."
+            IntegratedUsbmuxdCompanion.shared.lockdownImported()
+            showingIntegratedCompanion = true
+        } catch {
+            lockdownPairingLoaded = false
+            lockdownImportSucceeded = false
+            lockdownImportMessage = error.localizedDescription
+        }
+    }
+
+
     private var cancelButton: some View {
-        Button("Cancel", role: .cancel) { controller.cancel() }
+        Button("Cancel", role: .cancel) { service.cancel() }
             .pillButton()
     }
 
-    private func exportButton(for device: PairingController.PairedDevice) -> some View {
-        ShareLink(item: URL(fileURLWithPath: device.pairingFilePath)) {
+    private func exportButton(for url: URL) -> some View {
+        ShareLink(item: url) {
             Label("Export Pairing File", systemImage: "square.and.arrow.up")
                 .frame(maxWidth: .infinity)
         }
         .pillButton()
         .controlSize(.large)
-    }
-
-    private func lastPairingCard(_ device: PairingController.PairedDevice) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Last pairing")
-                .font(.subheadline.weight(.semibold))
-            Text("\(device.name.isEmpty ? "Device" : device.name) · \(device.date.formatted(date: .abbreviated, time: .shortened))")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            exportButton(for: device)
-        }
-        .padding()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(cornerRadius: 20)
     }
 
     private var selfPairNotice: some View {
@@ -331,8 +383,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Background keep-alive")
                 .font(.subheadline.weight(.semibold))
-            Toggle("Silent audio", isOn: $controller.keepAliveAudio)
-            Toggle("Location", isOn: $controller.keepAliveLocation)
+            Toggle("Silent audio", isOn: $keepAliveAudio)
+                .onChange(of: keepAliveAudio) { enabled in
+                    handleAudioKeepAliveChange(enabled)
+                }
+            Toggle("Location", isOn: $keepAliveLocation)
+                .onChange(of: keepAliveLocation) { enabled in
+                    handleLocationKeepAliveChange(enabled)
+                }
             Text("Keeps GassPair running while you enter the code in Settings. Silent audio is recommended.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -340,6 +398,25 @@ struct ContentView: View {
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(cornerRadius: 20)
+    }
+
+    private func handleAudioKeepAliveChange(_ enabled: Bool) {
+        if !enabled, !keepAliveLocation {
+            keepAliveLocation = true
+            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
+        }
+        BackgroundAudioManager.shared.configurationDidChange()
+        BackgroundLocationManager.shared.configurationDidChange()
+    }
+
+    private func handleLocationKeepAliveChange(_ enabled: Bool) {
+        if enabled {
+            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
+        } else if !keepAliveAudio {
+            keepAliveAudio = true
+        }
+        BackgroundAudioManager.shared.configurationDidChange()
+        BackgroundLocationManager.shared.configurationDidChange()
     }
 
     private var appIcon: some View {
